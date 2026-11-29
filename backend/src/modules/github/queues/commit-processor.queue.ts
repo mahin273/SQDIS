@@ -30,6 +30,7 @@ export interface CommitJobData {
   commit: ParsedCommitData;
   repositoryId: string;
   organizationId: string;
+  isBackfill?: boolean;
 }
 
 /**
@@ -257,6 +258,7 @@ export class CommitProcessorQueue implements OnModuleInit {
     commits: ParsedCommitData[],
     repositoryId: string,
     organizationId: string,
+    options?: { isBackfill?: boolean },
   ): Promise<Job<CommitJobData>[]> {
     if (commits.length === 0) {
       return [];
@@ -264,6 +266,7 @@ export class CommitProcessorQueue implements OnModuleInit {
 
     const BULK_CHUNK_SIZE = 500;
     const jobs: Job<CommitJobData>[] = [];
+    const isBackfill = options?.isBackfill;
 
     for (let i = 0; i < commits.length; i += BULK_CHUNK_SIZE) {
       const chunk = commits.slice(i, i + BULK_CHUNK_SIZE);
@@ -274,6 +277,7 @@ export class CommitProcessorQueue implements OnModuleInit {
           commit,
           repositoryId,
           organizationId,
+          ...(isBackfill !== undefined ? { isBackfill } : {}),
         },
         opts: {
           jobId: `commit-${commit.sha}-${repositoryId}`,

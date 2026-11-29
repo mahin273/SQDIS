@@ -346,4 +346,76 @@ describe('ScoresService', () => {
       ]);
     });
   });
+
+  describe('handleBackfillCompleted', () => {
+    it('warms HEAD AST cache once and persists FileASTMetric when cache is cold', async () => {
+      const localPrisma = {
+        repository: {
+          findUnique: jest.fn().mockResolvedValue({ fullName: 'acme/api' }),
+        },
+        fileASTMetric: {
+          upsert: jest.fn().mockResolvedValue({}),
+        },
+      };
+      const localMlClient = {
+        analyzeCodeQuality: jest
+          .fn()
+          .mockResolvedValueOnce({ complexity: [], security: [], dependency_cycles: [], code_smells: [] })
+          .mockResolvedValueOnce({
+            complexity: [
+              {
+                path: 'src/main.ts',
+                cyclomatic_complexity: 4,
+                cognitive_complexity: 2,
+                maintainability_index: 81.5,
+              },
+            ],
+            security: [],
+            dependency_cycles: [],
+            code_smells: [],
+          }),
+      };
+      const localGithubService = {
+        getOctokitForOrganization: jest.fn().mockResolvedValue({}),
+      };
+      const localGithubApiService = {
+        fetchRepositoryCodeFiles: jest
+          .fn()
+          .mockResolvedValue([{ path: 'src/main.ts', content: 'export const x = 1;' }]),
+      };
+
+      const localService = new ScoresService(
+        localPrisma as any,
+        { emit: jest.fn() } as any,
+        localMlClient as any,
+        cacheService as any,
+        scoreQueue as any,
+        localGithubService as any,
+        localGithubApiService as any,
+      );
+
+      await localService.handleBackfillCompleted({
+        repositoryId: 'repo-1',
+        organizationId: 'org-1',
+      });
+
+      expect(localGithubApiService.fetchRepositoryCodeFiles).toHaveBeenCalledWith(
+        expect.anything(),
+        'acme',
+        'api',
+        40,
+      );
+      expect(localMlClient.analyzeCodeQuality).toHaveBeenCalledTimes(2);
+      expect(localPrisma.fileASTMetric.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            repositoryId_filePath: {
+              repositoryId: 'repo-1',
+              filePath: 'src/main.ts',
+            },
+          },
+        }),
+      );
+    });
+  });
 });

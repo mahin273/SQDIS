@@ -32,10 +32,12 @@ export class CommitProcessor extends WorkerHost {
     this.logger.log(`Processing commit job ${job.id}: ${job.data.commit.sha}`);
 
     try {
-      const { commit, repositoryId, organizationId } = job.data;
+      const { commit, repositoryId, organizationId, isBackfill } = job.data;
 
       // Process the commit using the commits service
-      const result = await this.commitsService.processCommit(commit, repositoryId, organizationId);
+      const result = await this.commitsService.processCommit(commit, repositoryId, organizationId, {
+        isBackfill,
+      });
 
       this.logger.log(
         `Successfully processed commit ${commit.sha}: ${result.filesChanged} files, ${result.linesAdded}+ ${result.linesDeleted}-`,

@@ -8,6 +8,7 @@ export interface CommitJobData {
   commit: ParsedCommitData;
   repositoryId: string;
   organizationId: string;
+  isBackfill?: boolean;
 }
 
 /**

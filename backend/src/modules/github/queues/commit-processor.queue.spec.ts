@@ -66,4 +66,38 @@ describe('CommitProcessorQueue', () => {
     ]);
     expect(jobs).toHaveLength(2);
   });
+
+  it('propagates isBackfill option into job data when provided', async () => {
+    const commit: ParsedCommitData = {
+      sha: 'sha-backfill',
+      message: 'msg',
+      timestamp: new Date('2026-11-01T00:00:00Z'),
+      authorName: 'Alice',
+      authorEmail: 'alice@example.com',
+      committerName: 'Alice',
+      committerEmail: 'alice@example.com',
+      filesAdded: [],
+      filesRemoved: [],
+      filesModified: [],
+      repositoryId: 0,
+      repositoryFullName: 'acme/api',
+      forced: false,
+    };
+
+    await queueService.addCommitJobs([commit], 'repo-1', 'org-1', { isBackfill: true });
+
+    expect(addBulk).toHaveBeenCalledWith([
+      {
+        name: 'commit-sha-backfill',
+        data: {
+          type: 'process_commit',
+          commit,
+          repositoryId: 'repo-1',
+          organizationId: 'org-1',
+          isBackfill: true,
+        },
+        opts: { jobId: 'commit-sha-backfill-repo-1' },
+      },
+    ]);
+  });
 });

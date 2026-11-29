@@ -1,6 +1,6 @@
 import { Injectable, Logger, NotFoundException, ForbiddenException, Inject, forwardRef } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { Queue } from 'bullmq';
 import { Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../prisma';
@@ -1301,6 +1301,142 @@ export class ScoresService {
   }
 
   /**
+   * Warm HEAD AST cache once after repository backfill queues new commits
+   */
+  @OnEvent('repository.backfill.completed')
+  async handleBackfillCompleted(payload: {
+    repositoryId: string;
+    organizationId: string;
+  }): Promise<void> {
+    if (!payload?.repositoryId || !payload?.organizationId) {
+      return;
+    }
+
+    try {
+      await this.analyzeAndPersistRepoAST(payload.repositoryId, payload.organizationId);
+    } catch (error) {
+      this.logger.warn(
+        `Failed post-backfill AST warm-up for repository ${payload.repositoryId}: ${error}`,
+      );
+    }
+  }
+
+  /**
+   * Analyze a repository's AST cache (warming from HEAD via GitHub if cold) and persist FileASTMetric rows
+   */
+  private async analyzeAndPersistRepoAST(
+    repoId: string,
+    organizationId: string,
+  ): Promise<{
+    securityIssuesCount: number;
+    dependencyCyclesCount: number;
+    codeSmellsCount: number;
+    astRecommendations: string[];
+  }> {
+    let securityIssuesCount = 0;
+    let dependencyCyclesCount = 0;
+    let codeSmellsCount = 0;
+    const astRecommendations: string[] = [];
+
+    try {
+      let qualityResult = await this.mlClient.analyzeCodeQuality({
+        repository_id: repoId,
+        files: [],
+      });
+
+      if (!qualityResult || qualityResult.complexity.length === 0) {
+        this.logger.log(`AST cache for repository ${repoId} is cold. Running warm-up...`);
+
+        const repository = await this.prisma.repository.findUnique({
+          where: { id: repoId },
+          select: { fullName: true },
+        });
+
+        if (repository) {
+          const [owner, repoName] = repository.fullName.split('/');
+          const octokit = await this.githubService.getOctokitForOrganization(organizationId);
+
+          const initialFiles = await this.githubApiService.fetchRepositoryCodeFiles(
+            octokit,
+            owner,
+            repoName,
+            40,
+          );
+
+          if (initialFiles.length > 0) {
+            qualityResult = await this.mlClient.analyzeCodeQuality({
+              repository_id: repoId,
+              files: initialFiles,
+            });
+          }
+        }
+      }
+
+      if (qualityResult) {
+        securityIssuesCount = qualityResult.security.length;
+        dependencyCyclesCount = qualityResult.dependency_cycles.length;
+        codeSmellsCount = qualityResult.code_smells.length;
+
+        if (qualityResult.complexity) {
+          for (const comp of qualityResult.complexity) {
+            try {
+              await this.prisma.fileASTMetric.upsert({
+                where: {
+                  repositoryId_filePath: {
+                    repositoryId: repoId,
+                    filePath: comp.path,
+                  },
+                },
+                update: {
+                  cyclomaticComplexity: comp.cyclomatic_complexity,
+                  cognitiveComplexity: comp.cognitive_complexity,
+                  maintainabilityIndex: comp.maintainability_index,
+                },
+                create: {
+                  repositoryId: repoId,
+                  filePath: comp.path,
+                  cyclomaticComplexity: comp.cyclomatic_complexity,
+                  cognitiveComplexity: comp.cognitive_complexity,
+                  maintainabilityIndex: comp.maintainability_index,
+                },
+              });
+            } catch (dbErr) {
+              this.logger.warn(`Failed to save AST metrics for file ${comp.path}: ${dbErr}`);
+            }
+          }
+        }
+
+        for (const issue of qualityResult.security) {
+          astRecommendations.push(`[${issue.severity} SECURITY] in ${issue.path}: ${issue.message}`);
+        }
+
+        for (const cycle of qualityResult.dependency_cycles) {
+          astRecommendations.push(
+            `[CIRCULAR DEPENDENCY] Cycle detected: ${cycle.files.join(' -> ')}`,
+          );
+        }
+
+        if (qualityResult.taint_issues) {
+          for (const taint of qualityResult.taint_issues) {
+            astRecommendations.push(
+              `[CRITICAL TAINT] Variable '${taint.variable_name}' from source '${taint.source}' reaches dangerous sink '${taint.sink}' at line ${taint.line_number} in ${taint.path}`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`AST analysis failed for repository ${repoId}: ${err}`);
+    }
+
+    return {
+      securityIssuesCount,
+      dependencyCyclesCount,
+      codeSmellsCount,
+      astRecommendations,
+    };
+  }
+
+  /**
    * Calculate and store SQS score for a project
    *
    * @param projectId - Project ID
@@ -1346,100 +1482,11 @@ export class ScoresService {
     const astRecommendations: string[] = [];
 
     for (const repoId of repositoryIds) {
-      try {
-        // 1. Try to analyze with current warm filesystem cache (files: [])
-        let qualityResult = await this.mlClient.analyzeCodeQuality({
-          repository_id: repoId,
-          files: [],
-        });
-
-        // 2. If result is null or has 0 files analyzed, cache is cold. Warm it up!
-        if (!qualityResult || qualityResult.complexity.length === 0) {
-          this.logger.log(`AST cache for repository ${repoId} is cold. Running warm-up...`);
-          
-          const repository = await this.prisma.repository.findUnique({
-            where: { id: repoId },
-            select: { fullName: true }
-          });
-          
-          if (repository) {
-            const [owner, repoName] = repository.fullName.split('/');
-            const octokit = await this.githubService.getOctokitForOrganization(organizationId);
-            
-            // Download up to 40 core files for fast, complete repository mapping
-            const initialFiles = await this.githubApiService.fetchRepositoryCodeFiles(octokit, owner, repoName, 40);
-            
-            if (initialFiles.length > 0) {
-              // Analyze full initial set in a single request, warming cache and producing analysis
-              qualityResult = await this.mlClient.analyzeCodeQuality({
-                repository_id: repoId,
-                files: initialFiles,
-              });
-            }
-          }
-        }
-
-        // 3. Process and persist the AST analysis results
-        if (qualityResult) {
-          totalSecurityIssues += qualityResult.security.length;
-          totalDependencyCycles += qualityResult.dependency_cycles.length;
-          totalCodeSmells += qualityResult.code_smells.length;
-
-          // Save file AST complexity metrics to PostgreSQL database using upsert
-          if (qualityResult.complexity) {
-            for (const comp of qualityResult.complexity) {
-              try {
-                await this.prisma.fileASTMetric.upsert({
-                  where: {
-                    repositoryId_filePath: {
-                      repositoryId: repoId,
-                      filePath: comp.path,
-                    },
-                  },
-                  update: {
-                    cyclomaticComplexity: comp.cyclomatic_complexity,
-                    cognitiveComplexity: comp.cognitive_complexity,
-                    maintainabilityIndex: comp.maintainability_index,
-                  },
-                  create: {
-                    repositoryId: repoId,
-                    filePath: comp.path,
-                    cyclomaticComplexity: comp.cyclomatic_complexity,
-                    cognitiveComplexity: comp.cognitive_complexity,
-                    maintainabilityIndex: comp.maintainability_index,
-                  },
-                });
-              } catch (dbErr) {
-                this.logger.warn(`Failed to save AST metrics for file ${comp.path}: ${dbErr}`);
-              }
-            }
-          }
-
-          // Append security warnings to recommendations
-          for (const issue of qualityResult.security) {
-            const path = issue.path;
-            const msg = issue.message;
-            const severity = issue.severity;
-            astRecommendations.push(`[${severity} SECURITY] in ${path}: ${msg}`);
-          }
-
-          // Append dependency cycles warnings
-          for (const cycle of qualityResult.dependency_cycles) {
-            astRecommendations.push(`[CIRCULAR DEPENDENCY] Cycle detected: ${cycle.files.join(' -> ')}`);
-          }
-
-          // Append taint tracking issues
-          if (qualityResult.taint_issues) {
-            for (const taint of qualityResult.taint_issues) {
-              astRecommendations.push(
-                `[CRITICAL TAINT] Variable '${taint.variable_name}' from source '${taint.source}' reaches dangerous sink '${taint.sink}' at line ${taint.line_number} in ${taint.path}`,
-              );
-            }
-          }
-        }
-      } catch (err) {
-        this.logger.warn(`AST analysis failed for repository ${repoId}: ${err}`);
-      }
+      const repoAst = await this.analyzeAndPersistRepoAST(repoId, organizationId);
+      totalSecurityIssues += repoAst.securityIssuesCount;
+      totalDependencyCycles += repoAst.dependencyCyclesCount;
+      totalCodeSmells += repoAst.codeSmellsCount;
+      astRecommendations.push(...repoAst.astRecommendations);
     }
 
     // Adjust features dynamically based on static code analysis debt

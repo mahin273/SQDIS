@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../../../prisma';
 import { GitHubService } from '../github.service';
 import { GitHubApiService } from './github-api.service';
@@ -27,6 +28,7 @@ export class BackfillService {
     private readonly githubService: GitHubService,
     private readonly githubApiService: GitHubApiService,
     private readonly commitProcessorQueue: CommitProcessorQueue,
+    @Optional() private readonly eventEmitter?: EventEmitter2,
   ) {}
 
   /**
@@ -92,6 +94,7 @@ export class BackfillService {
         batch,
         repositoryId,
         repository.organizationId,
+        { isBackfill: true },
       );
       commitsQueued += queuedJobs.length;
 
@@ -105,6 +108,13 @@ export class BackfillService {
       where: { id: repositoryId },
       data: { lastSyncAt: new Date() },
     });
+
+    if (commitsQueued > 0) {
+      this.eventEmitter?.emit('repository.backfill.completed', {
+        repositoryId,
+        organizationId: repository.organizationId,
+      });
+    }
 
     this.logger.log(
       `Backfill complete for ${repository.fullName}: ${commitsQueued} commits queued`,
