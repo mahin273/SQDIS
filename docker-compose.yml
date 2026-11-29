@@ -50,6 +50,8 @@ services:
       - ML_SERVICE_SECRET=${ML_SERVICE_SECRET:-sqdis-ml-internal-secret-token}
     env_file:
       - .env
+    volumes:
+      - ml_ast_cache:/app/data/ast_cache
     healthcheck:
       test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/api/ml/health\")' || exit 1"]
       interval: 10s
@@ -276,5 +278,6 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+  ml_ast_cache:
   prometheus_data:
   grafana_data:

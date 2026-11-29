@@ -1,10 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Octokit } from '@octokit/rest';
 import { GitHubCommitDetail, GitHubFileChange } from '../../commits/types';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
-import { execSync } from 'child_process';
+
+const ALLOWED_CODE_EXTENSIONS = /\.(ts|tsx|js|jsx|py|go|java|cpp|c|rb|php|cs)$/i;
+const IGNORED_CODE_PATHS =
+  /(^|\/)(node_modules|dist|build|\.git|\.github|vendor|__pycache__|tests?|docs|mocks?)(\/|$)|\.(spec|test)\.|(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/i;
+const MAX_BLOB_SIZE_BYTES = 512 * 1024;
+const BLOB_FETCH_BATCH_SIZE = 10;
 
 /**
  * Service for interacting with GitHub API
@@ -144,79 +146,19 @@ export class GitHubApiService {
     repo: string,
     maxFiles = 40,
   ): Promise<Array<{ path: string; content: string }>> {
+    if (maxFiles <= 0) {
+      return [];
+    }
+
     this.logger.debug(`Fetching repository code files for ${owner}/${repo}`);
     try {
-      // 1. Get repository info to find default branch
+      // Fetch default branch metadata and root tree SHA before requesting individual blobs
       const { data: repoInfo } = await octokit.rest.repos.get({
         owner,
         repo,
       });
       const defaultBranch = repoInfo.default_branch || 'main';
 
-      // Attempt tarball download and native tar command extraction
-      try {
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-repo-'));
-        const tarPath = path.join(tempDir, 'repo.tar.gz');
-        const extractDir = path.join(tempDir, 'extracted');
-        fs.mkdirSync(extractDir);
-
-        this.logger.debug(`Downloading tarball for ${owner}/${repo}@${defaultBranch} to ${tarPath}`);
-        const response = await octokit.rest.repos.downloadTarballArchive({
-          owner,
-          repo,
-          ref: defaultBranch,
-        });
-
-        const buffer = Buffer.from(response.data as ArrayBuffer);
-        fs.writeFileSync(tarPath, buffer);
-
-        this.logger.debug(`Extracting tarball ${tarPath} to ${extractDir}`);
-        execSync(`tar -xf "${tarPath}" -C "${extractDir}"`);
-
-        const allowedExtensions = /\.(ts|tsx|js|jsx|py|go|java|cpp|c|rb|php|cs)$/i;
-        const ignoredPaths = /(node_modules|dist|build|\.git|\.github|vendor|__pycache__|tests|test|docs|mocks|mock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)/i;
-
-        const results: Array<{ path: string; content: string }> = [];
-
-        const readDirRecursive = (dir: string) => {
-          const items = fs.readdirSync(dir);
-          for (const item of items) {
-            const fullPath = path.join(dir, item);
-            const stat = fs.statSync(fullPath);
-            if (stat.isDirectory()) {
-              readDirRecursive(fullPath);
-            } else {
-              const relPath = path.relative(extractDir, fullPath).replace(/\\/g, '/');
-              const parts = relPath.split('/');
-              if (parts.length > 1) {
-                const repoPath = parts.slice(1).join('/');
-                if (allowedExtensions.test(repoPath) && !ignoredPaths.test(repoPath)) {
-                  results.push({
-                    path: repoPath,
-                    content: fs.readFileSync(fullPath, 'utf8'),
-                  });
-                }
-              }
-            }
-          }
-        };
-
-        readDirRecursive(extractDir);
-
-        try {
-          fs.rmSync(tempDir, { recursive: true, force: true });
-        } catch (cleanupErr) {
-          this.logger.warn(`Failed to clean up temp dir ${tempDir}: ${cleanupErr}`);
-        }
-
-        const selectedFiles = results.slice(0, maxFiles);
-        this.logger.log(`Successfully fetched and extracted ${selectedFiles.length} files from tarball archive`);
-        return selectedFiles;
-      } catch (tarError) {
-        this.logger.warn(`Tarball-based extraction failed: ${tarError}. Falling back to sequential git blob API queries...`);
-      }
-
-      // Fallback: Get the latest commit of the default branch to find the root tree
       const { data: branchInfo } = await octokit.rest.repos.getBranch({
         owner,
         repo,
@@ -224,7 +166,6 @@ export class GitHubApiService {
       });
       const treeSha = branchInfo.commit.commit.tree.sha;
 
-      // Get tree recursively
       const { data: treeInfo } = await octokit.rest.git.getTree({
         owner,
         repo,
@@ -232,28 +173,31 @@ export class GitHubApiService {
         recursive: 'true',
       });
 
-      // Filter for relevant source code files
-      const allowedExtensions = /\.(ts|tsx|js|jsx|py|go|java|cpp|c|rb|php|cs)$/i;
-      const ignoredPaths = /(node_modules|dist|build|\.git|\.github|vendor|__pycache__|tests|test|docs|mocks|mock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)/i;
+      if (treeInfo.truncated) {
+        this.logger.warn(
+          `Git tree response was truncated for ${owner}/${repo}; sampling available source files`,
+        );
+      }
 
       const codeFiles = (treeInfo.tree || []).filter(
         (item) =>
           item.type === 'blob' &&
           item.path &&
-          allowedExtensions.test(item.path) &&
-          !ignoredPaths.test(item.path),
+          item.sha &&
+          ALLOWED_CODE_EXTENSIONS.test(item.path) &&
+          !IGNORED_CODE_PATHS.test(item.path) &&
+          (typeof item.size !== 'number' || item.size <= MAX_BLOB_SIZE_BYTES),
       );
 
       const selectedFiles = codeFiles.slice(0, maxFiles);
       this.logger.debug(
-        `Selected ${selectedFiles.length} files from ${owner}/${repo} for initial AST analysis`,
+        `Selected ${selectedFiles.length} files from ${owner}/${repo} for AST analysis`,
       );
 
       const results: Array<{ path: string; content: string }> = [];
-      const batchSize = 8;
 
-      for (let i = 0; i < selectedFiles.length; i += batchSize) {
-        const batch = selectedFiles.slice(i, i + batchSize);
+      for (let i = 0; i < selectedFiles.length; i += BLOB_FETCH_BATCH_SIZE) {
+        const batch = selectedFiles.slice(i, i + BLOB_FETCH_BATCH_SIZE);
         const batchResults = await Promise.all(
           batch.map(async (file) => {
             if (!file.sha || !file.path) return null;
@@ -263,7 +207,9 @@ export class GitHubApiService {
                 repo,
                 file_sha: file.sha,
               });
-              const content = Buffer.from(blob.content, 'base64').toString('utf8');
+              const content = blob.content
+                ? Buffer.from(blob.content, 'base64').toString('utf8')
+                : '';
               return { path: file.path, content };
             } catch (fileErr) {
               this.logger.warn(`Failed to fetch blob for ${file.path}: ${fileErr}`);
