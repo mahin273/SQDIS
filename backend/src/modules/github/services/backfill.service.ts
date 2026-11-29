@@ -7,9 +7,9 @@ import { CommitProcessorQueue } from '../queues/commit-processor.queue';
 import { filterNewCommits } from '../utils/commit-sync.util';
 
 /**
- * Default backfill period in days (1 year to encompass full historical context)
+ * Default backfill period in days (90 days for initial cold-start context)
  */
-const DEFAULT_BACKFILL_DAYS = 365;
+const DEFAULT_BACKFILL_DAYS = 90;
 
 /**
  * Batch size for queueing commits
@@ -35,7 +35,7 @@ export class BackfillService {
    * Backfill commits for a repository for the last N days (0 = full history)
    *
    * @param repositoryId - Internal repository ID
-   * @param days - Number of days to backfill (default: 365, 0 = all history)
+   * @param days - Number of days to backfill (default: 90, 0 = all history)
    * @returns Number of commits queued for processing
    */
   async backfillRepository(

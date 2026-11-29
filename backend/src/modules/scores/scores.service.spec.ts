@@ -217,7 +217,7 @@ describe('ScoresService', () => {
     });
   });
 
-  it('enqueues SQS recalculation after a new commit', async () => {
+  it('enqueues SQS recalculation after a new commit with deduplication and debounce', async () => {
     await service.triggerSQSRecalculationOnCommit('project-1', 'org-1', 'commit-1');
 
     expect(scoreQueue.add).toHaveBeenCalledWith(
@@ -233,6 +233,11 @@ describe('ScoresService', () => {
         jobId: expect.stringMatching(new RegExp(`^${ScoreJobType.SQS}-project-1-\\d+$`)),
         removeOnComplete: true,
         removeOnFail: 100,
+        deduplication: {
+          id: `${ScoreJobType.SQS}-project-1`,
+          keepLastIfActive: true,
+        },
+        delay: 3000,
       }),
     );
   });
@@ -276,8 +281,14 @@ describe('ScoresService', () => {
           organizationId: 'org-1',
           triggeredBy: 'manual',
         }),
-        expect.any(Object),
+        expect.objectContaining({
+          deduplication: {
+            id: `${ScoreJobType.DQS}-dev-1`,
+            keepLastIfActive: true,
+          },
+        }),
       );
+      expect(scoreQueue.add.mock.calls[0][2]).not.toHaveProperty('delay');
     });
   });
 

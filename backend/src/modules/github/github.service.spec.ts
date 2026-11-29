@@ -543,4 +543,50 @@ describe('GitHubService', () => {
       global.fetch = originalFetch;
     });
   });
+
+  describe('enableRepository backfill behavior', () => {
+    beforeEach(() => {
+      prisma.gitHubConnection.findMany.mockResolvedValue([]);
+      prisma.gitHubConnection.findUnique.mockResolvedValue(connection);
+      prisma.repository.findFirst.mockResolvedValue(null);
+      prisma.repository.create.mockResolvedValue(repository);
+      octokit.rest.repos.listWebhooks.mockResolvedValue({ data: [] });
+      octokit.rest.repos.createWebhook.mockResolvedValue({ data: { id: 99 } });
+    });
+
+    it('triggers a 90-day backfill by default when enabling a repository', async () => {
+      const backfillMock = {
+        backfillRepository: jest.fn().mockResolvedValue({
+          commitsQueued: 5,
+          startDate: new Date(),
+          endDate: new Date(),
+        }),
+      };
+      service.setBackfillService(backfillMock);
+
+      await service.enableRepository('org-1', '123', {
+        githubId: 123,
+        name: 'api',
+        fullName: 'acme/api',
+      });
+
+      expect(backfillMock.backfillRepository).toHaveBeenCalledWith('repo-1', 90);
+    });
+
+    it('skips automatic backfill when dto.backfill is false', async () => {
+      const backfillMock = {
+        backfillRepository: jest.fn(),
+      };
+      service.setBackfillService(backfillMock);
+
+      await service.enableRepository('org-1', '123', {
+        githubId: 123,
+        name: 'api',
+        fullName: 'acme/api',
+        backfill: false,
+      });
+
+      expect(backfillMock.backfillRepository).not.toHaveBeenCalled();
+    });
+  });
 });
