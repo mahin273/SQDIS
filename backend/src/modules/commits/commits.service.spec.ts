@@ -630,5 +630,53 @@ describe('CommitsService', () => {
         }),
       );
     });
+
+    it('skips handleIncrementalASTUpdate when processCommit runs in backfill mode', async () => {
+      prisma.commit.findUnique.mockResolvedValue(null);
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'user-1',
+        email: 'dev@example.com',
+        name: 'Dev User',
+        avatarUrl: 'https://example.com/avatar.png',
+        githubId: '42',
+        memberships: [{ organizationId: 'org-1' }],
+      });
+      prisma.commit.create.mockResolvedValue({
+        id: 'commit-backfill-1',
+        sha: 'sha-backfill-1',
+        authorEmail: 'dev@example.com',
+        linesAdded: 10,
+        linesDeleted: 2,
+        filesChanged: 1,
+        churnRatio: 0.2,
+        developerId: 'user-1',
+        classification: CommitClassification.FEATURE,
+        fileChanges: [],
+      });
+      prisma.projectRepository.findMany.mockResolvedValue([]);
+
+      await service.processCommit(
+        {
+          sha: 'sha-backfill-1',
+          message: 'feat: historical commit',
+          authorEmail: 'dev@example.com',
+          authorName: 'Dev User',
+          committerName: 'Dev User',
+          committerEmail: 'dev@example.com',
+          filesAdded: [],
+          filesRemoved: [],
+          filesModified: ['src/app.ts'],
+          repositoryId: 1,
+          repositoryFullName: 'acme/api',
+          timestamp: new Date('2026-10-01T00:00:00.000Z'),
+          forced: false,
+        },
+        'repo-1',
+        'org-1',
+        { isBackfill: true },
+      );
+
+      expect(scoresService.handleIncrementalASTUpdate).not.toHaveBeenCalled();
+    });
   });
 });

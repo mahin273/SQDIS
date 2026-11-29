@@ -1,3 +1,4 @@
+import type { EventEmitter2 } from '@nestjs/event-emitter';
 import { BackfillService } from './backfill.service';
 import type { PrismaService } from '../../../prisma';
 import type { GitHubService } from '../github.service';
@@ -14,6 +15,7 @@ describe('BackfillService', () => {
   let githubService: { getOctokitForOrganization: jest.Mock };
   let githubApiService: { fetchCommitsList: jest.Mock; fetchCommitDetails: jest.Mock };
   let commitProcessorQueue: { addCommitJobs: jest.Mock };
+  let eventEmitter: { emit: jest.Mock };
 
   beforeEach(() => {
     prisma = {
@@ -42,16 +44,20 @@ describe('BackfillService', () => {
         Promise.resolve(commits.map((c) => ({ id: `commit-${c.sha}-repo-1` }))),
       ),
     };
+    eventEmitter = {
+      emit: jest.fn(),
+    };
 
     service = new BackfillService(
       prisma as unknown as PrismaService,
       githubService as unknown as GitHubService,
       githubApiService as unknown as GitHubApiService,
       commitProcessorQueue as unknown as CommitProcessorQueue,
+      eventEmitter as unknown as EventEmitter2,
     );
   });
 
-  it('enqueues only new commits in bulk without calling fetchCommitDetails', async () => {
+  it('enqueues only new commits in bulk with isBackfill and emits completion event', async () => {
     const commits: ParsedCommitData[] = [
       {
         sha: 'sha-existing',
@@ -94,8 +100,39 @@ describe('BackfillService', () => {
       [commits[1]],
       'repo-1',
       'org-1',
+      { isBackfill: true },
     );
+    expect(eventEmitter.emit).toHaveBeenCalledWith('repository.backfill.completed', {
+      repositoryId: 'repo-1',
+      organizationId: 'org-1',
+    });
     expect(prisma.repository.update).toHaveBeenCalled();
     expect(result.commitsQueued).toBe(1);
+  });
+
+  it('does not emit backfill completion event when all commits already exist', async () => {
+    githubApiService.fetchCommitsList.mockResolvedValue([
+      {
+        sha: 'sha-existing',
+        message: 'old',
+        timestamp: new Date('2026-11-01T00:00:00Z'),
+        authorName: 'Alice',
+        authorEmail: 'alice@example.com',
+        committerName: 'Alice',
+        committerEmail: 'alice@example.com',
+        filesAdded: [],
+        filesRemoved: [],
+        filesModified: [],
+        repositoryId: 0,
+        repositoryFullName: 'acme/api',
+        forced: false,
+      },
+    ]);
+
+    const result = await service.backfillRepository('repo-1', 30);
+
+    expect(result.commitsQueued).toBe(0);
+    expect(commitProcessorQueue.addCommitJobs).not.toHaveBeenCalled();
+    expect(eventEmitter.emit).not.toHaveBeenCalled();
   });
 });
