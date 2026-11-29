@@ -57,6 +57,17 @@ const WEBHOOK_SECRET_LENGTH = 32;
 const INITIAL_BACKFILL_DAYS = 90;
 
 /**
+ * Redis TTL (seconds) for cached GitHub repository catalog per organization
+ */
+const GITHUB_REPOS_CACHE_TTL_SECONDS = 300;
+
+interface CachedGitHubRepoSummary {
+  id: number;
+  name: string;
+  full_name: string;
+}
+
+/**
  * Response type for GitHub connection
  */
 export interface GitHubConnectionResponse {
@@ -113,6 +124,20 @@ export class GitHubService {
       this.logger.debug(`Cleared repository secret cache for GitHub ID: ${githubId}`);
     } catch (error) {
       this.logger.warn(`Failed to clear repository secret cache: ${error}`);
+    }
+  }
+
+  private getOrgReposCacheKey(organizationId: string): string {
+    return `github:repos:${organizationId}`;
+  }
+
+  private async clearOrganizationReposCache(organizationId: string): Promise<void> {
+    try {
+      if (typeof this.cacheService?.delete === 'function') {
+        await this.cacheService.delete(this.getOrgReposCacheKey(organizationId));
+      }
+    } catch (error) {
+      this.logger.warn(`Failed to clear GitHub repository list cache: ${error}`);
     }
   }
 
@@ -334,12 +359,14 @@ export class GitHubService {
         where: { organizationId },
         data: { encryptedPAT, scopes, connectedAt: new Date() },
       });
+      await this.clearOrganizationReposCache(organizationId);
       return this.mapConnectionToResponse(connection);
     }
 
     const connection = await this.prisma.gitHubConnection.create({
       data: { organizationId, encryptedPAT, scopes },
     });
+    await this.clearOrganizationReposCache(organizationId);
     return this.mapConnectionToResponse(connection);
   }
 
@@ -376,6 +403,8 @@ export class GitHubService {
       this.prisma.repository.deleteMany({ where: { organizationId } }),
       this.prisma.gitHubConnection.delete({ where: { organizationId } }),
     ]);
+
+    await this.clearOrganizationReposCache(organizationId);
   }
 
   /**
@@ -470,14 +499,48 @@ export class GitHubService {
     return undefined;
   }
 
+  private async listDbRepositories(
+    organizationId: string,
+    onlyEnabled: boolean,
+    allowedRepoIds?: string[],
+  ): Promise<RepositoryResponse[]> {
+    const where: any = { organizationId };
+    if (onlyEnabled) {
+      where.isEnabled = true;
+    }
+    if (allowedRepoIds !== undefined) {
+      where.id = { in: allowedRepoIds };
+    }
+    const dbRepos = await this.prisma.repository.findMany({
+      where,
+      orderBy: { name: 'asc' },
+      include: {
+        _count: { select: { commits: true } },
+        projectRepositories: { select: { projectId: true } },
+      },
+    });
+    const projectScoreMap = await this.getProjectScoreMap(dbRepos);
+    return dbRepos.map((repo) => ({
+      id: repo.id,
+      githubId: repo.githubId,
+      name: repo.name,
+      fullName: repo.fullName,
+      isEnabled: repo.isEnabled,
+      lastSyncAt: repo.lastSyncAt,
+      commitCount: repo._count?.commits ?? 0,
+      sqsScore: this.resolveSqsScore(repo.id, repo.projectRepositories, projectScoreMap),
+    }));
+  }
+
   /**
-   * List available repositories from GitHub using Octokit pagination
+   * List available repositories from GitHub using Octokit pagination (cached per org in Redis)
    * When onlyConnected is true, returns only connected/enabled repositories from the database
    */
   async listRepositories(
     organizationId: string,
     onlyConnected: boolean = false,
     caller?: { id: string; role?: string },
+    refresh: boolean = false,
   ): Promise<RepositoryResponse[]> {
     const repoInclude = {
       _count: { select: { commits: true } },
@@ -497,26 +560,7 @@ export class GitHubService {
     }
 
     if (onlyConnected) {
-      const where: any = { organizationId, isEnabled: true };
-      if (allowedRepoIds !== undefined) {
-        where.id = { in: allowedRepoIds };
-      }
-      const dbRepos = await this.prisma.repository.findMany({
-        where,
-        orderBy: { name: 'asc' },
-        include: repoInclude,
-      });
-      const projectScoreMap = await this.getProjectScoreMap(dbRepos);
-      return dbRepos.map((repo) => ({
-        id: repo.id,
-        githubId: repo.githubId,
-        name: repo.name,
-        fullName: repo.fullName,
-        isEnabled: repo.isEnabled,
-        lastSyncAt: repo.lastSyncAt,
-        commitCount: repo._count?.commits ?? 0,
-        sqsScore: this.resolveSqsScore(repo.id, repo.projectRepositories, projectScoreMap),
-      }));
+      return this.listDbRepositories(organizationId, true, allowedRepoIds);
     }
 
     const connection = await this.prisma.gitHubConnection.findUnique({
@@ -524,38 +568,41 @@ export class GitHubService {
     });
 
     if (!connection) {
-      const where: any = { organizationId };
-      if (allowedRepoIds !== undefined) {
-        where.id = { in: allowedRepoIds };
-      }
-      const dbRepos = await this.prisma.repository.findMany({
-        where,
-        orderBy: { name: 'asc' },
-        include: repoInclude,
-      });
-      const projectScoreMap = await this.getProjectScoreMap(dbRepos);
-      return dbRepos.map((repo) => ({
-        id: repo.id,
-        githubId: repo.githubId,
-        name: repo.name,
-        fullName: repo.fullName,
-        isEnabled: repo.isEnabled,
-        lastSyncAt: repo.lastSyncAt,
-        commitCount: repo._count?.commits ?? 0,
-        sqsScore: this.resolveSqsScore(repo.id, repo.projectRepositories, projectScoreMap),
-      }));
+      return this.listDbRepositories(organizationId, false, allowedRepoIds);
     }
 
     try {
-      const pat = this.encryptionService.decrypt(connection.encryptedPAT);
-      const octokit = this.createOctokit(pat);
+      const cacheKey = this.getOrgReposCacheKey(organizationId);
+      let githubRepos: CachedGitHubRepoSummary[] | null = null;
 
-      const repos = await octokit.paginate(octokit.rest.repos.listForAuthenticatedUser, {
-        sort: 'updated',
-        per_page: 100,
-      });
+      if (!refresh && typeof this.cacheService?.get === 'function') {
+        githubRepos = await this.cacheService.get<CachedGitHubRepoSummary[]>(cacheKey);
+      }
 
-      const existingRepoWhere: any = { organizationId, githubId: { in: repos.map((r) => r.id) } };
+      if (!githubRepos) {
+        const pat = this.encryptionService.decrypt(connection.encryptedPAT);
+        const octokit = this.createOctokit(pat);
+
+        const repos = await octokit.paginate(octokit.rest.repos.listForAuthenticatedUser, {
+          sort: 'updated',
+          per_page: 100,
+        });
+
+        githubRepos = repos.map((repo) => ({
+          id: repo.id,
+          name: repo.name,
+          full_name: repo.full_name,
+        }));
+
+        if (typeof this.cacheService?.set === 'function') {
+          await this.cacheService.set(cacheKey, githubRepos, GITHUB_REPOS_CACHE_TTL_SECONDS);
+        }
+      }
+
+      const existingRepoWhere: any = {
+        organizationId,
+        githubId: { in: githubRepos.map((r) => r.id) },
+      };
       if (allowedRepoIds !== undefined) {
         existingRepoWhere.id = { in: allowedRepoIds };
       }
@@ -568,7 +615,7 @@ export class GitHubService {
       const existingRepoMap = new Map(existingRepos.map((r) => [r.githubId, r]));
       const projectScoreMap = await this.getProjectScoreMap(existingRepos);
 
-      const mappedRepos = repos.map((repo) => {
+      const mappedRepos = githubRepos.map((repo) => {
         const existingRepo = existingRepoMap.get(repo.id);
         return {
           id: existingRepo?.id || '',
@@ -591,26 +638,7 @@ export class GitHubService {
       return mappedRepos;
     } catch (error: any) {
       this.logger.warn(`Failed to fetch repositories from GitHub API: ${error?.message}`);
-      const where: any = { organizationId };
-      if (allowedRepoIds !== undefined) {
-        where.id = { in: allowedRepoIds };
-      }
-      const dbRepos = await this.prisma.repository.findMany({
-        where,
-        orderBy: { name: 'asc' },
-        include: repoInclude,
-      });
-      const projectScoreMap = await this.getProjectScoreMap(dbRepos);
-      return dbRepos.map((repo) => ({
-        id: repo.id,
-        githubId: repo.githubId,
-        name: repo.name,
-        fullName: repo.fullName,
-        isEnabled: repo.isEnabled,
-        lastSyncAt: repo.lastSyncAt,
-        commitCount: repo._count?.commits ?? 0,
-        sqsScore: this.resolveSqsScore(repo.id, repo.projectRepositories, projectScoreMap),
-      }));
+      return this.listDbRepositories(organizationId, false, allowedRepoIds);
     }
   }
 

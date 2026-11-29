@@ -589,4 +589,77 @@ describe('GitHubService', () => {
       expect(backfillMock.backfillRepository).not.toHaveBeenCalled();
     });
   });
+
+  describe('listRepositories Redis caching', () => {
+    beforeEach(() => {
+      cacheService.get = jest.fn();
+      cacheService.set = jest.fn();
+      prisma.gitHubConnection.findUnique.mockResolvedValue(connection);
+    });
+
+    it('returns cached GitHub catalog on cache hit without calling octokit.paginate', async () => {
+      cacheService.get.mockResolvedValue([
+        { id: 123, name: 'api', full_name: 'acme/api' },
+        { id: 456, name: 'web', full_name: 'acme/web' },
+      ]);
+      prisma.repository.findMany.mockResolvedValue([repository]);
+
+      const repos = await service.listRepositories('org-1');
+
+      expect(cacheService.get).toHaveBeenCalledWith('github:repos:org-1');
+      expect(octokit.paginate).not.toHaveBeenCalled();
+      expect(cacheService.set).not.toHaveBeenCalled();
+      expect(repos).toHaveLength(2);
+      expect(repos[0]).toMatchObject({ id: 'repo-1', githubId: 123, isEnabled: true });
+      expect(repos[1]).toMatchObject({ id: '', githubId: 456, isEnabled: false });
+    });
+
+    it('fetches from GitHub and populates Redis cache on cache miss', async () => {
+      cacheService.get.mockResolvedValue(null);
+      octokit.paginate.mockResolvedValue([{ id: 123, name: 'api', full_name: 'acme/api' }]);
+      prisma.repository.findMany.mockResolvedValue([repository]);
+
+      await service.listRepositories('org-1');
+
+      expect(octokit.paginate).toHaveBeenCalledTimes(1);
+      expect(cacheService.set).toHaveBeenCalledWith(
+        'github:repos:org-1',
+        [{ id: 123, name: 'api', full_name: 'acme/api' }],
+        300,
+      );
+    });
+
+    it('bypasses Redis cache when refresh is true', async () => {
+      octokit.paginate.mockResolvedValue([{ id: 789, name: 'new', full_name: 'acme/new' }]);
+      prisma.repository.findMany.mockResolvedValue([]);
+
+      const repos = await service.listRepositories('org-1', false, undefined, true);
+
+      expect(cacheService.get).not.toHaveBeenCalled();
+      expect(octokit.paginate).toHaveBeenCalledTimes(1);
+      expect(cacheService.set).toHaveBeenCalledWith(
+        'github:repos:org-1',
+        [{ id: 789, name: 'new', full_name: 'acme/new' }],
+        300,
+      );
+      expect(repos[0]).toMatchObject({ githubId: 789, fullName: 'acme/new' });
+    });
+
+    it('invalidates cached repository list when connecting or disconnecting GitHub', async () => {
+      jest.spyOn(service, 'validatePAT').mockResolvedValue({
+        valid: true,
+        scopes: ['repo', 'read:org', 'admin:repo_hook'],
+      });
+      prisma.gitHubConnection.findUnique.mockResolvedValueOnce(null);
+      prisma.gitHubConnection.create.mockResolvedValueOnce(connection);
+
+      await service.connectAccount('org-1', 'pat-token');
+      expect(cacheService.delete).toHaveBeenCalledWith('github:repos:org-1');
+
+      prisma.gitHubConnection.findUnique.mockResolvedValueOnce(connection);
+      prisma.repository.findMany.mockResolvedValueOnce([]);
+      await service.disconnectAccount('org-1');
+      expect(cacheService.delete).toHaveBeenCalledWith('github:repos:org-1');
+    });
+  });
 });
