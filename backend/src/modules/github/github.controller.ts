@@ -310,13 +310,21 @@ export class GitHubController {
     status: 404,
     description: 'No GitHub connection found',
   })
+  @ApiQuery({ name: 'connected', required: false, type: String })
+  @ApiQuery({ name: 'refresh', required: false, type: String })
   async listRepositories(
     @GetOrganization('id') organizationId: string | undefined,
     @Query('connected') connected?: string,
+    @Query('refresh') refresh?: string,
     @GetUser() user?: RequestUser,
   ) {
     const orgId = this.validateOrganizationContext(organizationId);
-    return this.githubService.listRepositories(orgId, connected === 'true', user);
+    return this.githubService.listRepositories(
+      orgId,
+      connected === 'true',
+      user,
+      refresh === 'true',
+    );
   }
 
   /**
