@@ -258,11 +258,30 @@ export class CommitProcessorQueue implements OnModuleInit {
     repositoryId: string,
     organizationId: string,
   ): Promise<Job<CommitJobData>[]> {
+    if (commits.length === 0) {
+      return [];
+    }
+
+    const BULK_CHUNK_SIZE = 500;
     const jobs: Job<CommitJobData>[] = [];
 
-    for (const commit of commits) {
-      const job = await this.addCommitJob(commit, repositoryId, organizationId);
-      jobs.push(job);
+    for (let i = 0; i < commits.length; i += BULK_CHUNK_SIZE) {
+      const chunk = commits.slice(i, i + BULK_CHUNK_SIZE);
+      const bulkItems = chunk.map((commit) => ({
+        name: `commit-${commit.sha}`,
+        data: {
+          type: 'process_commit' as const,
+          commit,
+          repositoryId,
+          organizationId,
+        },
+        opts: {
+          jobId: `commit-${commit.sha}-${repositoryId}`,
+        },
+      }));
+
+      const added = await this.commitQueue.addBulk(bulkItems);
+      jobs.push(...added);
     }
 
     this.logger.log(`Queued ${jobs.length} commits for processing`);

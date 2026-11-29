@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Octokit } from '@octokit/rest';
 import { GitHubCommitDetail, GitHubFileChange } from '../../commits/types';
+import { ParsedCommitData } from '../dto/webhook-payload.dto';
 
 const ALLOWED_CODE_EXTENSIONS = /\.(ts|tsx|js|jsx|py|go|java|cpp|c|rb|php|cs)$/i;
 const IGNORED_CODE_PATHS =
@@ -94,6 +95,69 @@ export class GitHubApiService {
   }
 
   /**
+   * Fetch commits with metadata from GitHub listCommits pagination without extra per-commit API calls
+   */
+  async fetchCommitsList(
+    octokit: Octokit,
+    owner: string,
+    repo: string,
+    repositoryFullName: string,
+    since?: Date,
+    until?: Date,
+  ): Promise<ParsedCommitData[]> {
+    this.logger.debug(
+      `Fetching commit list for ${owner}/${repo}${since ? ` since ${since.toISOString()}` : ''}`,
+    );
+
+    try {
+      const params: {
+        owner: string;
+        repo: string;
+        per_page: number;
+        since?: string;
+        until?: string;
+      } = {
+        owner,
+        repo,
+        per_page: 100,
+      };
+      if (since) {
+        params.since = since.toISOString();
+      }
+      if (until) {
+        params.until = until.toISOString();
+      }
+
+      const commits = await octokit.paginate(octokit.rest.repos.listCommits, params);
+
+      return commits.map((item) => {
+        const author = item.commit?.author;
+        const committer = item.commit?.committer;
+        const rawDate = author?.date || committer?.date;
+
+        return {
+          sha: item.sha,
+          message: item.commit?.message || '',
+          timestamp: rawDate ? new Date(rawDate) : new Date(),
+          authorName: author?.name || 'Unknown',
+          authorEmail: author?.email || 'unknown@unknown.com',
+          committerName: committer?.name || author?.name || 'Unknown',
+          committerEmail: committer?.email || author?.email || 'unknown@unknown.com',
+          filesAdded: [],
+          filesRemoved: [],
+          filesModified: [],
+          repositoryId: 0,
+          repositoryFullName,
+          forced: false,
+        };
+      });
+    } catch (error) {
+      this.logger.error(`Failed to fetch commits for ${owner}/${repo}: ${error}`);
+      throw error;
+    }
+  }
+
+  /**
    * Fetch commits for a repository within a date range
    *
    * @param octokit - Authenticated Octokit instance
@@ -110,25 +174,17 @@ export class GitHubApiService {
     since: Date,
     until?: Date,
   ): Promise<string[]> {
-    this.logger.debug(`Fetching commits for ${owner}/${repo} since ${since.toISOString()}`);
-
-    try {
-      const commits = await octokit.paginate(octokit.rest.repos.listCommits, {
-        owner,
-        repo,
-        since: since.toISOString(),
-        until: until?.toISOString(),
-        per_page: 100,
-      });
-
-      const shas = commits.map((commit) => commit.sha);
-      this.logger.debug(`Found ${shas.length} commits since ${since.toISOString()}`);
-
-      return shas;
-    } catch (error) {
-      this.logger.error(`Failed to fetch commits: ${error}`);
-      throw error;
-    }
+    const commits = await this.fetchCommitsList(
+      octokit,
+      owner,
+      repo,
+      `${owner}/${repo}`,
+      since,
+      until,
+    );
+    const shas = commits.map((commit) => commit.sha);
+    this.logger.debug(`Found ${shas.length} commits since ${since.toISOString()}`);
+    return shas;
   }
 
   /**

@@ -128,4 +128,85 @@ describe('GitHubApiService', () => {
       expect(files).toEqual([]);
     });
   });
+
+  describe('fetchCommitsList', () => {
+    it('maps paginated listCommits responses into ParsedCommitData without calling getCommit', async () => {
+      const getCommit = jest.fn();
+      const listCommits = jest.fn();
+      const paginate = jest.fn().mockResolvedValue([
+        {
+          sha: 'sha-1',
+          commit: {
+            message: 'feat: initial commit',
+            author: { name: 'Alice', email: 'alice@example.com', date: '2026-11-01T10:00:00Z' },
+            committer: { name: 'Alice', email: 'alice@example.com', date: '2026-11-01T10:00:00Z' },
+          },
+        },
+        {
+          sha: 'sha-2',
+          commit: {
+            message: 'fix: edge case',
+            author: {},
+          },
+        },
+      ]);
+      const octokit = {
+        paginate,
+        rest: {
+          repos: { listCommits, getCommit },
+        },
+      } as unknown as Octokit;
+
+      const since = new Date('2026-10-01T00:00:00.000Z');
+      const until = new Date('2026-11-02T00:00:00.000Z');
+      const commits = await service.fetchCommitsList(
+        octokit,
+        'acme',
+        'api',
+        'acme/api',
+        since,
+        until,
+      );
+
+      expect(getCommit).not.toHaveBeenCalled();
+      expect(paginate).toHaveBeenCalledWith(listCommits, {
+        owner: 'acme',
+        repo: 'api',
+        per_page: 100,
+        since: since.toISOString(),
+        until: until.toISOString(),
+      });
+      expect(commits).toHaveLength(2);
+      expect(commits[0]).toMatchObject({
+        sha: 'sha-1',
+        message: 'feat: initial commit',
+        authorName: 'Alice',
+        authorEmail: 'alice@example.com',
+        repositoryFullName: 'acme/api',
+        forced: false,
+      });
+      expect(commits[1]).toMatchObject({
+        sha: 'sha-2',
+        message: 'fix: edge case',
+        authorName: 'Unknown',
+        authorEmail: 'unknown@unknown.com',
+      });
+    });
+
+    it('returns commit SHAs from fetchCommitsSince', async () => {
+      const octokit = {
+        paginate: jest.fn().mockResolvedValue([{ sha: 'sha-1' }, { sha: 'sha-2' }]),
+        rest: { repos: { listCommits: jest.fn() } },
+      } as unknown as Octokit;
+
+      const shas = await service.fetchCommitsSince(
+        octokit,
+        'acme',
+        'api',
+        new Date('2026-11-01T00:00:00Z'),
+      );
+
+      expect(shas).toEqual(['sha-1', 'sha-2']);
+    });
+  });
 });

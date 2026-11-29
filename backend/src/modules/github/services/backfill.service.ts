@@ -1,10 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Octokit } from '@octokit/rest';
 import { PrismaService } from '../../../prisma';
 import { GitHubService } from '../github.service';
 import { GitHubApiService } from './github-api.service';
 import { CommitProcessorQueue } from '../queues/commit-processor.queue';
-import { ParsedCommitData } from '../dto/webhook-payload.dto';
+import { filterNewCommits } from '../utils/commit-sync.util';
 
 /**
  * Default backfill period in days (1 year to encompass full historical context)
@@ -12,7 +11,7 @@ import { ParsedCommitData } from '../dto/webhook-payload.dto';
 const DEFAULT_BACKFILL_DAYS = 365;
 
 /**
- * Batch size for processing commits
+ * Batch size for queueing commits
  */
 const COMMIT_BATCH_SIZE = 100;
 
@@ -66,50 +65,38 @@ export class BackfillService {
       `Fetching commits for ${repository.fullName} from ${startDate ? startDate.toISOString() : 'beginning of repository'} to ${endDate.toISOString()}`,
     );
 
-    // Fetch all commit SHAs using pagination
-    const commitShas = await this.fetchCommitShasWithPagination(
+    const commits = await this.githubApiService.fetchCommitsList(
       octokit,
       owner,
       repo,
+      repository.fullName,
       startDate,
       endDate,
     );
 
-    this.logger.log(`Found ${commitShas.length} commits to backfill for ${repository.fullName}`);
+    this.logger.log(`Found ${commits.length} commits to backfill for ${repository.fullName}`);
 
     // Filter out commits that already exist in the database
-    const existingCommits = await this.prisma.commit.findMany({
-      where: {
-        repositoryId,
-        sha: { in: commitShas },
-      },
-      select: { sha: true },
-    });
-
-    const existingShas = new Set(existingCommits.map((c) => c.sha));
-    const newCommitShas = commitShas.filter((sha) => !existingShas.has(sha));
+    const newCommits = await filterNewCommits(this.prisma, repositoryId, commits);
+    const existingCount = commits.length - newCommits.length;
 
     this.logger.log(
-      `${newCommitShas.length} new commits to process (${existingShas.size} already exist)`,
+      `${newCommits.length} new commits to process (${existingCount} already exist)`,
     );
 
-    // Process commits in batches
+    // Enqueue commits in bulk batches; CommitProcessor fetches full commit details once
     let commitsQueued = 0;
-    for (let i = 0; i < newCommitShas.length; i += COMMIT_BATCH_SIZE) {
-      const batch = newCommitShas.slice(i, i + COMMIT_BATCH_SIZE);
-      const queuedCount = await this.processCommitBatch(
-        octokit,
-        owner,
-        repo,
+    for (let i = 0; i < newCommits.length; i += COMMIT_BATCH_SIZE) {
+      const batch = newCommits.slice(i, i + COMMIT_BATCH_SIZE);
+      const queuedJobs = await this.commitProcessorQueue.addCommitJobs(
         batch,
         repositoryId,
         repository.organizationId,
-        repository.fullName,
       );
-      commitsQueued += queuedCount;
+      commitsQueued += queuedJobs.length;
 
       this.logger.debug(
-        `Processed batch ${Math.floor(i / COMMIT_BATCH_SIZE) + 1}: ${queuedCount} commits queued`,
+        `Queued batch ${Math.floor(i / COMMIT_BATCH_SIZE) + 1}: ${queuedJobs.length} commits`,
       );
     }
 
@@ -124,112 +111,6 @@ export class BackfillService {
     );
 
     return { commitsQueued, startDate: startDate ?? null, endDate };
-  }
-
-  /**
-   * Fetch commit SHAs with pagination support
-   *
-   * @param octokit - Authenticated Octokit instance
-   * @param owner - Repository owner
-   * @param repo - Repository name
-   * @param since - Start date
-   * @param until - End date
-   * @returns Array of commit SHAs
-   */
-  private async fetchCommitShasWithPagination(
-    octokit: Octokit,
-    owner: string,
-    repo: string,
-    since?: Date,
-    until?: Date,
-  ): Promise<string[]> {
-    this.logger.debug(`Fetching commits with pagination for ${owner}/${repo}`);
-
-    try {
-      const params: any = {
-        owner,
-        repo,
-        per_page: 100,
-      };
-      if (since) {
-        params.since = since.toISOString();
-      }
-      if (until) {
-        params.until = until.toISOString();
-      }
-
-      // Use Octokit's built-in pagination
-      const commits = await octokit.paginate(octokit.rest.repos.listCommits, params);
-
-      return (commits as any[]).map((commit) => commit.sha);
-    } catch (error) {
-      this.logger.error(`Failed to fetch commits with pagination: ${error}`);
-      throw error;
-    }
-  }
-
-  /**
-   * Process a batch of commits by fetching details and queueing for processing
-   *
-   * @param octokit - Authenticated Octokit instance
-   * @param owner - Repository owner
-   * @param repo - Repository name
-   * @param shas - Array of commit SHAs to process
-   * @param repositoryId - Internal repository ID
-   * @param organizationId - Organization ID
-   * @param repositoryFullName - Full repository name (owner/repo)
-   * @returns Number of commits successfully queued
-   */
-  private async processCommitBatch(
-    octokit: Octokit,
-    owner: string,
-    repo: string,
-    shas: string[],
-    repositoryId: string,
-    organizationId: string,
-    repositoryFullName: string,
-  ): Promise<number> {
-    let queuedCount = 0;
-
-    for (const sha of shas) {
-      try {
-        const commitDetail = await this.githubApiService.fetchCommitDetails(
-          octokit,
-          owner,
-          repo,
-          sha,
-        );
-
-        const parsedCommit: ParsedCommitData = {
-          sha: commitDetail.sha,
-          message: commitDetail.commit.message,
-          timestamp: new Date(commitDetail.commit.author.date),
-          authorName: commitDetail.commit.author.name,
-          authorEmail: commitDetail.commit.author.email,
-          committerName: commitDetail.commit.committer.name,
-          committerEmail: commitDetail.commit.committer.email,
-          filesAdded: commitDetail.files.filter((f) => f.status === 'added').map((f) => f.filename),
-          filesRemoved: commitDetail.files
-            .filter((f) => f.status === 'removed')
-            .map((f) => f.filename),
-          filesModified: commitDetail.files
-            .filter((f) => f.status === 'modified' || f.status === 'changed')
-            .map((f) => f.filename),
-          repositoryId: 0, // Will be set by the queue processor
-          repositoryFullName,
-          forced: false,
-        };
-
-        await this.commitProcessorQueue.addCommitJob(parsedCommit, repositoryId, organizationId);
-
-        queuedCount++;
-      } catch (error) {
-        this.logger.warn(`Failed to process commit ${sha}: ${error}`);
-        // Continue with other commits even if one fails
-      }
-    }
-
-    return queuedCount;
   }
 
   /**

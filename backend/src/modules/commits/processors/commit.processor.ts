@@ -6,10 +6,12 @@ import { CommitJobData, ProcessedCommitResult } from '../types';
 import { CommitsService } from '../commits.service';
 import { BullMQMetricsService } from '../../metrics';
 
+const COMMIT_PROCESSOR_CONCURRENCY = 5;
+
 /**
  * BullMQ Worker for processing commit jobs
  */
-@Processor(COMMIT_QUEUE)
+@Processor(COMMIT_QUEUE, { concurrency: COMMIT_PROCESSOR_CONCURRENCY })
 export class CommitProcessor extends WorkerHost {
   private readonly logger = new Logger(CommitProcessor.name);
 
