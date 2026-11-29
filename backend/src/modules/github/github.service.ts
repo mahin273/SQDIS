@@ -52,6 +52,11 @@ const SCOPE_ALTERNATIVES: Record<string, string[]> = {
 const WEBHOOK_SECRET_LENGTH = 32;
 
 /**
+ * Initial commit backfill window (days) when enabling a repository
+ */
+const INITIAL_BACKFILL_DAYS = 90;
+
+/**
  * Response type for GitHub connection
  */
 export interface GitHubConnectionResponse {
@@ -680,8 +685,10 @@ export class GitHubService {
     // Ensure repository is bridged to a Project for project-level features
     await this.ensureProjectForRepository(repository.id, repository.name, organizationId);
 
-    // Trigger backfill for last 90 days of commits asynchronously
-    this.triggerBackfill(repository.id);
+    // Trigger backfill for last 90 days of commits asynchronously unless explicitly disabled
+    if (dto.backfill !== false) {
+      this.triggerBackfill(repository.id, INITIAL_BACKFILL_DAYS);
+    }
 
     return this.mapRepositoryToResponse(repository);
   }
@@ -741,7 +748,7 @@ export class GitHubService {
   /**
    * Trigger backfill for a repository asynchronously
    */
-  private triggerBackfill(repositoryId: string): void {
+  private triggerBackfill(repositoryId: string, days: number = INITIAL_BACKFILL_DAYS): void {
     if (!this.backfillService) {
       this.logger.warn('BackfillService not available, skipping backfill');
       return;
@@ -749,7 +756,7 @@ export class GitHubService {
 
     // Run backfill asynchronously without blocking the response
     this.backfillService
-      .backfillRepository(repositoryId)
+      .backfillRepository(repositoryId, days)
       .then((result) => {
         this.logger.log(
           `Backfill completed for repository ${repositoryId}: ${result.commitsQueued} commits queued`,

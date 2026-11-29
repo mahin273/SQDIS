@@ -17,6 +17,8 @@ import { SCORE_QUEUE } from '../../config';
 import { GitHubService } from '../github/github.service';
 import { GitHubApiService } from '../github/services/github-api.service';
 
+const SCORE_COMMIT_DEBOUNCE_MS = 3000;
+
 /**
  * Service for DQS and SQS score management
  */
@@ -919,6 +921,11 @@ export class ScoresService {
       jobId,
       removeOnComplete: true,
       removeOnFail: 100,
+      deduplication: {
+        id: `${data.type}-${data.entityId}`,
+        keepLastIfActive: true,
+      },
+      ...(data.triggeredBy === 'commit' ? { delay: SCORE_COMMIT_DEBOUNCE_MS } : {}),
     });
   }
 

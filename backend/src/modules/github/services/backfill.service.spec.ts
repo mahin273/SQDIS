@@ -135,4 +135,17 @@ describe('BackfillService', () => {
     expect(commitProcessorQueue.addCommitJobs).not.toHaveBeenCalled();
     expect(eventEmitter.emit).not.toHaveBeenCalled();
   });
+
+  it('defaults backfill window to 90 days when days parameter is omitted', async () => {
+    githubApiService.fetchCommitsList.mockResolvedValue([]);
+
+    const result = await service.backfillRepository('repo-1');
+
+    expect(result.startDate).not.toBeNull();
+    const diffDays = Math.round(
+      (result.endDate.getTime() - result.startDate!.getTime()) / (1000 * 60 * 60 * 24),
+    );
+    expect(diffDays).toBeGreaterThanOrEqual(89);
+    expect(diffDays).toBeLessThanOrEqual(91);
+  });
 });

@@ -1,5 +1,5 @@
 /**eslint-disable */
-import { IsString,IsNotEmpty, IsOptional, IsNumber } from "class-validator";
+import { IsBoolean, IsString, IsNotEmpty, IsOptional, IsNumber } from "class-validator";
 import { ApiProperty,ApiPropertyOptional } from "@nestjs/swagger";
 
 /**
@@ -35,5 +35,6 @@ export class EnableRepoDto {
     default: true,
   })
   @IsOptional()
+  @IsBoolean()
   backfill?: boolean = true;
 }
